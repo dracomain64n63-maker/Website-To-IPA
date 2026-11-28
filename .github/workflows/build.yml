@@ -4,8 +4,14 @@ name: Build Website IPA
 on:
   workflow_dispatch:
     inputs:
+      app_name:
+        description: "Name displayed under the app icon"
+        required: true
+        type: string
+        default: "GTA 6"
+
       website_url:
-        description: "HTTPS website to open in the app"
+        description: "HTTPS website to open"
         required: true
         type: string
         default: "https://grandtheftgta.com/"
@@ -18,6 +24,7 @@ jobs:
     runs-on: macos-latest
 
     env:
+      APP_NAME: ${{ inputs.app_name }}
       WEBSITE_URL: ${{ inputs.website_url }}
 
     steps:
@@ -25,22 +32,34 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install XcodeGen
-        run: brew install xcodegen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
 
-      - name: Validate website and create configuration
+      - name: Validate inputs and create website configuration
         shell: bash
         run: |
-          mkdir -p WebsiteApp/Sources WebsiteApp/Resources
+          mkdir -p WebsiteApp/Sources
+          mkdir -p WebsiteApp/Resources
 
           python3 - <<'PY'
           import os
           import plistlib
           from urllib.parse import urlsplit
 
-          website = os.environ["WEBSITE_URL"].strip()
+          app_name = os.environ.get("APP_NAME", "").strip()
+          website = os.environ.get("WEBSITE_URL", "").strip()
+
+          if not app_name:
+              raise SystemExit("App name cannot be empty.")
+
+          if "\n" in app_name or "\r" in app_name:
+              raise SystemExit("Invalid app name.")
 
           try:
               parsed = urlsplit(website)
+
               valid = (
                   parsed.scheme.lower() == "https"
                   and bool(parsed.hostname)
@@ -48,18 +67,146 @@ jobs:
                   and parsed.password is None
                   and not any(c.isspace() for c in website)
               )
+
               parsed.port
+
           except ValueError:
               valid = False
 
           if not valid:
-              raise SystemExit("Invalid HTTPS website URL")
+              raise SystemExit("Enter a valid HTTPS website URL.")
 
-          with open("WebsiteApp/Resources/WebsiteConfig.plist", "wb") as f:
+          with open(
+              "WebsiteApp/Resources/WebsiteConfig.plist", "wb"
+          ) as f:
               plistlib.dump({"WebsiteURL": website}, f)
+
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              f.write("APP_NAME=" + app_name + "\n")
           PY
 
-      - name: Create iOS app source
+      - name: Download GTA VI logo and create app icon
+        shell: bash
+        run: |
+          ICON_DIR="WebsiteApp/Assets.xcassets/AppIcon.appiconset"
+
+          mkdir -p "$ICON_DIR"
+
+          curl -fL --retry 3 --retry-delay 2 \
+            "https://thumb.wikimedia.org/wikipedia/commons/thumb/9/94/Grand_Theft_Auto_VI_logo.svg/1280px-Grand_Theft_Auto_VI_logo.svg.png" \
+            -o "$RUNNER_TEMP/gta-vi-logo.png"
+
+          file "$RUNNER_TEMP/gta-vi-logo.png" | grep -q "PNG image data"
+
+          cat > "$RUNNER_TEMP/create_icon.swift" <<'SWIFT'
+          import AppKit
+          import Foundation
+
+          let arguments = CommandLine.arguments
+
+          guard arguments.count == 3 else {
+              fatalError("Invalid icon arguments.")
+          }
+
+          let inputURL = URL(fileURLWithPath: arguments[1])
+          let outputURL = URL(fileURLWithPath: arguments[2])
+
+          guard let image = NSImage(contentsOf: inputURL) else {
+              fatalError("Could not load GTA VI logo.")
+          }
+
+          let side = 1024
+
+          guard let bitmap = NSBitmapImageRep(
+              bitmapDataPlanes: nil,
+              pixelsWide: side,
+              pixelsHigh: side,
+              bitsPerSample: 8,
+              samplesPerPixel: 4,
+              hasAlpha: true,
+              isPlanar: false,
+              colorSpaceName: .deviceRGB,
+              bytesPerRow: 0,
+              bitsPerPixel: 0
+          ) else {
+              fatalError("Could not create app icon.")
+          }
+
+          bitmap.size = NSSize(width: side, height: side)
+
+          NSGraphicsContext.saveGraphicsState()
+
+          guard let context = NSGraphicsContext(bitmapImageRep: bitmap) else {
+              fatalError("Could not create graphics context.")
+          }
+
+          NSGraphicsContext.current = context
+          context.imageInterpolation = .high
+
+          NSColor.black.setFill()
+          NSRect(x: 0, y: 0, width: side, height: side).fill()
+
+          let sourceSize = image.size
+
+          let scale = min(
+              CGFloat(side) / sourceSize.width,
+              CGFloat(side) / sourceSize.height
+          ) * 0.88
+
+          let drawWidth = sourceSize.width * scale
+          let drawHeight = sourceSize.height * scale
+
+          let drawRect = NSRect(
+              x: (CGFloat(side) - drawWidth) / 2,
+              y: (CGFloat(side) - drawHeight) / 2,
+              width: drawWidth,
+              height: drawHeight
+          )
+
+          image.draw(
+              in: drawRect,
+              from: NSRect(origin: .zero, size: sourceSize),
+              operation: .sourceOver,
+              fraction: 1.0
+          )
+
+          context.flushGraphics()
+          NSGraphicsContext.restoreGraphicsState()
+
+          guard let png = bitmap.representation(
+              using: .png,
+              properties: [:]
+          ) else {
+              fatalError("Could not export app icon PNG.")
+          }
+
+          try png.write(to: outputURL, options: .atomic)
+          SWIFT
+
+          swift "$RUNNER_TEMP/create_icon.swift" \
+            "$RUNNER_TEMP/gta-vi-logo.png" \
+            "$ICON_DIR/AppIcon.png"
+
+          cat > "$ICON_DIR/Contents.json" <<'JSON'
+          {
+            "images": [
+              {
+                "filename": "AppIcon.png",
+                "idiom": "universal",
+                "platform": "ios",
+                "size": "1024x1024"
+              }
+            ],
+            "info": {
+              "author": "xcode",
+              "version": 1
+            }
+          }
+          JSON
+
+          test -s "$ICON_DIR/AppIcon.png"
+
+      - name: Create iOS application source
         shell: bash
         run: |
           cat > WebsiteApp/Sources/AppDelegate.swift <<'SWIFT'
@@ -68,21 +215,31 @@ jobs:
 
           @main
           final class AppDelegate: UIResponder, UIApplicationDelegate {
+
               var window: UIWindow?
 
               func application(
                   _ application: UIApplication,
-                  didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+                  didFinishLaunchingWithOptions launchOptions:
+                      [UIApplication.LaunchOptionsKey: Any]? = nil
               ) -> Bool {
+
                   let appWindow = UIWindow(frame: UIScreen.main.bounds)
+
                   appWindow.rootViewController = WebsiteViewController()
+
                   window = appWindow
                   appWindow.makeKeyAndVisible()
+
                   return true
               }
           }
 
-          final class WebsiteViewController: UIViewController, WKNavigationDelegate, WKUIDelegate {
+          final class WebsiteViewController:
+              UIViewController,
+              WKNavigationDelegate,
+              WKUIDelegate {
+
               private var webView: WKWebView!
 
               override var prefersStatusBarHidden: Bool {
@@ -95,14 +252,21 @@ jobs:
                   view.backgroundColor = .black
 
                   let configuration = WKWebViewConfiguration()
+
                   let preferences = WKWebpagePreferences()
                   preferences.allowsContentJavaScript = true
+
                   configuration.defaultWebpagePreferences = preferences
 
-                  webView = WKWebView(frame: .zero, configuration: configuration)
+                  webView = WKWebView(
+                      frame: .zero,
+                      configuration: configuration
+                  )
+
                   webView.translatesAutoresizingMaskIntoConstraints = false
                   webView.navigationDelegate = self
                   webView.uiDelegate = self
+
                   webView.scrollView.contentInsetAdjustmentBehavior = .never
                   webView.allowsBackForwardNavigationGestures = false
 
@@ -121,11 +285,12 @@ jobs:
                           withExtension: "plist"
                       ),
                       let data = try? Data(contentsOf: configURL),
-                      let config = try? PropertyListSerialization.propertyList(
+                      let plist = try? PropertyListSerialization.propertyList(
                           from: data,
                           options: [],
                           format: nil
-                      ) as? [String: String],
+                      ),
+                      let config = plist as? [String: String],
                       let website = config["WebsiteURL"],
                       let url = URL(string: website),
                       url.scheme?.lowercased() == "https",
@@ -143,9 +308,11 @@ jobs:
                   for navigationAction: WKNavigationAction,
                   windowFeatures: WKWindowFeatures
               ) -> WKWebView? {
+
                   if navigationAction.targetFrame == nil {
                       webView.load(navigationAction.request)
                   }
+
                   return nil
               }
           }
@@ -168,21 +335,17 @@ jobs:
               platform: iOS
 
               sources:
-                - path: Sources
-                - path: Resources/WebsiteConfig.plist
-                  buildPhase: resources
-
-              info:
-                path: Info.plist
-                properties:
-                  CFBundleDisplayName: "GTA 6"
-                  UILaunchScreen: {}
+                - Sources
+                - Resources
+                - Assets.xcassets
 
               settings:
                 base:
-                  PRODUCT_BUNDLE_IDENTIFIER: com.websiteipa.gta6
+                  PRODUCT_BUNDLE_IDENTIFIER: com.websiteipa.websiteapp
+                  GENERATE_INFOPLIST_FILE: "YES"
                   SWIFT_VERSION: "5.0"
                   TARGETED_DEVICE_FAMILY: "1"
+                  ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
           YAML
 
           cd WebsiteApp
@@ -198,6 +361,8 @@ jobs:
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
             -derivedDataPath "$GITHUB_WORKSPACE/build" \
+            "INFOPLIST_KEY_CFBundleDisplayName=$APP_NAME" \
+            ASSETCATALOG_COMPILER_APPICON_NAME=AppIcon \
             CODE_SIGNING_ALLOWED=NO
 
       - name: Package IPA
@@ -206,21 +371,35 @@ jobs:
           APP_PATH="$GITHUB_WORKSPACE/build/Build/Products/Release-iphoneos/WebsiteApp.app"
 
           if [ ! -d "$APP_PATH" ]; then
-              echo "ERROR: Application build failed."
+              echo "ERROR: WebsiteApp.app was not generated."
               exit 1
           fi
+
+          if [ ! -f "$APP_PATH/Assets.car" ]; then
+              echo "ERROR: App icon asset catalog was not compiled."
+              exit 1
+          fi
+
+          /usr/libexec/PlistBuddy \
+            -c "Print :CFBundleDisplayName" \
+            "$APP_PATH/Info.plist"
 
           mkdir -p Payload
           cp -R "$APP_PATH" Payload/WebsiteApp.app
 
-          ditto -c -k --sequesterRsrc --keepParent Payload GTA-6.ipa
+          IPA_FILENAME="$(python3 -c 'import os,re; n=re.sub(r"[^A-Za-z0-9._-]+","-",os.environ["APP_NAME"]).strip(".-_"); print((n or "WebsiteApp")+".ipa")')"
 
-          test -s GTA-6.ipa
+          ditto -c -k --sequesterRsrc --keepParent \
+            Payload "$IPA_FILENAME"
+
+          test -s "$IPA_FILENAME"
+
+          echo "IPA_FILENAME=$IPA_FILENAME" >> "$GITHUB_ENV"
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: GTA-6-IPA
-          path: GTA-6.ipa
+          name: Website-IPA
+          path: ${{ env.IPA_FILENAME }}
           if-no-files-found: error
           compression-level: 0
