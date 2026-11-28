@@ -1,0 +1,220 @@
+
+name: Build Website IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      website_url:
+        description: "HTTPS website to open in the app"
+        required: true
+        type: string
+        default: "https://grandtheftgta.com/"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    env:
+      WEBSITE_URL: ${{ inputs.website_url }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+
+      - name: Validate website and create app configuration
+        shell: bash
+        run: |
+          mkdir -p WebsiteApp/Sources
+
+          python3 - <<'PY'
+          import os
+          import plistlib
+          from urllib.parse import urlsplit
+
+          website = os.environ.get("WEBSITE_URL", "").strip()
+
+          try:
+              parsed = urlsplit(website)
+              valid = (
+                  parsed.scheme.lower() == "https"
+                  and bool(parsed.hostname)
+                  and parsed.username is None
+                  and parsed.password is None
+                  and not any(character.isspace() for character in website)
+              )
+              parsed.port
+          except ValueError:
+              valid = False
+
+          if not valid:
+              raise SystemExit("Invalid website_url. Enter a complete HTTPS URL.")
+
+          with open("WebsiteApp/WebsiteConfig.plist", "wb") as config_file:
+              plistlib.dump({"WebsiteURL": website}, config_file)
+          PY
+
+      - name: Create iOS app source
+        shell: bash
+        run: |
+          cat > WebsiteApp/Sources/AppDelegate.swift <<'SWIFT'
+          import UIKit
+          import WebKit
+
+          @main
+          final class AppDelegate: UIResponder, UIApplicationDelegate {
+              var window: UIWindow?
+
+              func application(
+                  _ application: UIApplication,
+                  didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+              ) -> Bool {
+                  let appWindow = UIWindow(frame: UIScreen.main.bounds)
+                  appWindow.rootViewController = WebsiteViewController()
+                  window = appWindow
+                  appWindow.makeKeyAndVisible()
+                  return true
+              }
+          }
+
+          final class WebsiteViewController: UIViewController, WKNavigationDelegate, WKUIDelegate {
+              private var webView: WKWebView!
+
+              override var prefersStatusBarHidden: Bool {
+                  return true
+              }
+
+              override func viewDidLoad() {
+                  super.viewDidLoad()
+
+                  view.backgroundColor = .black
+
+                  let configuration = WKWebViewConfiguration()
+                  let pagePreferences = WKWebpagePreferences()
+                  pagePreferences.allowsContentJavaScript = true
+                  configuration.defaultWebpagePreferences = pagePreferences
+
+                  let browser = WKWebView(frame: .zero, configuration: configuration)
+                  webView = browser
+                  browser.navigationDelegate = self
+                  browser.uiDelegate = self
+                  browser.translatesAutoresizingMaskIntoConstraints = false
+                  browser.scrollView.contentInsetAdjustmentBehavior = .never
+                  browser.allowsBackForwardNavigationGestures = false
+
+                  view.addSubview(browser)
+                  NSLayoutConstraint.activate([
+                      browser.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+                      browser.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+                      browser.topAnchor.constraint(equalTo: view.topAnchor),
+                      browser.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+                  ])
+
+                  guard
+                      let configURL = Bundle.main.url(forResource: "WebsiteConfig", withExtension: "plist"),
+                      let configData = try? Data(contentsOf: configURL),
+                      let configObject = try? PropertyListSerialization.propertyList(
+                          from: configData,
+                          options: [],
+                          format: nil
+                      ),
+                      let config = configObject as? [String: String],
+                      let website = config["WebsiteURL"],
+                      let url = URL(string: website),
+                      url.scheme?.lowercased() == "https",
+                      url.host != nil
+                  else {
+                      return
+                  }
+
+                  browser.load(URLRequest(url: url))
+              }
+
+              func webView(
+                  _ webView: WKWebView,
+                  createWebViewWith configuration: WKWebViewConfiguration,
+                  for navigationAction: WKNavigationAction,
+                  windowFeatures: WKWindowFeatures
+              ) -> WKWebView? {
+                  guard navigationAction.targetFrame == nil else {
+                      return nil
+                  }
+
+                  webView.load(navigationAction.request)
+                  return nil
+              }
+          }
+          SWIFT
+
+      - name: Create Xcode project
+        shell: bash
+        run: |
+          cat > WebsiteApp/project.yml <<'YAML'
+          name: WebsiteApp
+          options:
+            bundleIdPrefix: com.websiteipa
+            deploymentTarget:
+              iOS: "15.0"
+          targets:
+            WebsiteApp:
+              type: application
+              platform: iOS
+              sources:
+                - path: Sources
+                - path: WebsiteConfig.plist
+                  buildPhase: resources
+              info:
+                properties:
+                  CFBundleDisplayName: "GTA 6"
+                  UILaunchScreen: {}
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: com.websiteipa.gta6
+                  SWIFT_VERSION: "5.0"
+                  TARGETED_DEVICE_FAMILY: "1"
+          YAML
+
+          cd WebsiteApp
+          xcodegen generate --spec project.yml
+
+      - name: Build iOS app
+        run: |
+          xcodebuild \
+            -project WebsiteApp/WebsiteApp.xcodeproj \
+            -scheme WebsiteApp \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$GITHUB_WORKSPACE/build" \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Package IPA
+        shell: bash
+        run: |
+          APP_PATH="$GITHUB_WORKSPACE/build/Build/Products/Release-iphoneos/WebsiteApp.app"
+
+          if [ ! -d "$APP_PATH" ]; then
+            echo "The iOS app build did not produce WebsiteApp.app."
+            exit 1
+          fi
+
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          ditto -c -k --sequesterRsrc --keepParent Payload GTA-6.ipa
+
+          test -s GTA-6.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: GTA-6-IPA
+          path: GTA-6.ipa
+          if-no-files-found: error
+          compression-level: 0
