@@ -83,11 +83,10 @@ jobs:
           }
 
           final class WebsiteViewController: UIViewController, WKNavigationDelegate, WKUIDelegate {
-
               private var webView: WKWebView!
 
               override var prefersStatusBarHidden: Bool {
-                  true
+                  return true
               }
 
               override func viewDidLoad() {
@@ -129,7 +128,7 @@ jobs:
                       ) as? [String: String],
                       let website = config["WebsiteURL"],
                       let url = URL(string: website),
-                      url.scheme == "https",
+                      url.scheme?.lowercased() == "https",
                       url.host != nil
                   else {
                       return
@@ -169,12 +168,12 @@ jobs:
               platform: iOS
 
               sources:
-                - Sources
-
-              resources:
-                - Resources/WebsiteConfig.plist
+                - path: Sources
+                - path: Resources/WebsiteConfig.plist
+                  buildPhase: resources
 
               info:
+                path: Info.plist
                 properties:
                   CFBundleDisplayName: "GTA 6"
                   UILaunchScreen: {}
@@ -190,6 +189,7 @@ jobs:
           xcodegen generate --spec project.yml
 
       - name: Build iOS application
+        shell: bash
         run: |
           xcodebuild \
             -project WebsiteApp/WebsiteApp.xcodeproj \
@@ -206,8 +206,8 @@ jobs:
           APP_PATH="$GITHUB_WORKSPACE/build/Build/Products/Release-iphoneos/WebsiteApp.app"
 
           if [ ! -d "$APP_PATH" ]; then
-            echo "ERROR: Application build failed."
-            exit 1
+              echo "ERROR: Application build failed."
+              exit 1
           fi
 
           mkdir -p Payload
