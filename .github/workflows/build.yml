@@ -16,6 +16,7 @@ permissions:
 jobs:
   build:
     runs-on: macos-latest
+
     env:
       WEBSITE_URL: ${{ inputs.website_url }}
 
@@ -24,22 +25,19 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install XcodeGen
-        run: |
-          if ! command -v xcodegen >/dev/null 2>&1; then
-            brew install xcodegen
-          fi
+        run: brew install xcodegen
 
-      - name: Validate website and create app configuration
+      - name: Validate website and create configuration
         shell: bash
         run: |
-          mkdir -p WebsiteApp/Sources
+          mkdir -p WebsiteApp/Sources WebsiteApp/Resources
 
           python3 - <<'PY'
           import os
           import plistlib
           from urllib.parse import urlsplit
 
-          website = os.environ.get("WEBSITE_URL", "").strip()
+          website = os.environ["WEBSITE_URL"].strip()
 
           try:
               parsed = urlsplit(website)
@@ -48,17 +46,17 @@ jobs:
                   and bool(parsed.hostname)
                   and parsed.username is None
                   and parsed.password is None
-                  and not any(character.isspace() for character in website)
+                  and not any(c.isspace() for c in website)
               )
               parsed.port
           except ValueError:
               valid = False
 
           if not valid:
-              raise SystemExit("Invalid website_url. Enter a complete HTTPS URL.")
+              raise SystemExit("Invalid HTTPS website URL")
 
-          with open("WebsiteApp/WebsiteConfig.plist", "wb") as config_file:
-              plistlib.dump({"WebsiteURL": website}, config_file)
+          with open("WebsiteApp/Resources/WebsiteConfig.plist", "wb") as f:
+              plistlib.dump({"WebsiteURL": website}, f)
           PY
 
       - name: Create iOS app source
@@ -85,10 +83,11 @@ jobs:
           }
 
           final class WebsiteViewController: UIViewController, WKNavigationDelegate, WKUIDelegate {
+
               private var webView: WKWebView!
 
               override var prefersStatusBarHidden: Bool {
-                  return true
+                  true
               }
 
               override func viewDidLoad() {
@@ -97,44 +96,46 @@ jobs:
                   view.backgroundColor = .black
 
                   let configuration = WKWebViewConfiguration()
-                  let pagePreferences = WKWebpagePreferences()
-                  pagePreferences.allowsContentJavaScript = true
-                  configuration.defaultWebpagePreferences = pagePreferences
+                  let preferences = WKWebpagePreferences()
+                  preferences.allowsContentJavaScript = true
+                  configuration.defaultWebpagePreferences = preferences
 
-                  let browser = WKWebView(frame: .zero, configuration: configuration)
-                  webView = browser
-                  browser.navigationDelegate = self
-                  browser.uiDelegate = self
-                  browser.translatesAutoresizingMaskIntoConstraints = false
-                  browser.scrollView.contentInsetAdjustmentBehavior = .never
-                  browser.allowsBackForwardNavigationGestures = false
+                  webView = WKWebView(frame: .zero, configuration: configuration)
+                  webView.translatesAutoresizingMaskIntoConstraints = false
+                  webView.navigationDelegate = self
+                  webView.uiDelegate = self
+                  webView.scrollView.contentInsetAdjustmentBehavior = .never
+                  webView.allowsBackForwardNavigationGestures = false
 
-                  view.addSubview(browser)
+                  view.addSubview(webView)
+
                   NSLayoutConstraint.activate([
-                      browser.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-                      browser.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-                      browser.topAnchor.constraint(equalTo: view.topAnchor),
-                      browser.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+                      webView.topAnchor.constraint(equalTo: view.topAnchor),
+                      webView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+                      webView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+                      webView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
                   ])
 
                   guard
-                      let configURL = Bundle.main.url(forResource: "WebsiteConfig", withExtension: "plist"),
-                      let configData = try? Data(contentsOf: configURL),
-                      let configObject = try? PropertyListSerialization.propertyList(
-                          from: configData,
+                      let configURL = Bundle.main.url(
+                          forResource: "WebsiteConfig",
+                          withExtension: "plist"
+                      ),
+                      let data = try? Data(contentsOf: configURL),
+                      let config = try? PropertyListSerialization.propertyList(
+                          from: data,
                           options: [],
                           format: nil
-                      ),
-                      let config = configObject as? [String: String],
+                      ) as? [String: String],
                       let website = config["WebsiteURL"],
                       let url = URL(string: website),
-                      url.scheme?.lowercased() == "https",
+                      url.scheme == "https",
                       url.host != nil
                   else {
                       return
                   }
 
-                  browser.load(URLRequest(url: url))
+                  webView.load(URLRequest(url: url))
               }
 
               func webView(
@@ -143,37 +144,41 @@ jobs:
                   for navigationAction: WKNavigationAction,
                   windowFeatures: WKWindowFeatures
               ) -> WKWebView? {
-                  guard navigationAction.targetFrame == nil else {
-                      return nil
+                  if navigationAction.targetFrame == nil {
+                      webView.load(navigationAction.request)
                   }
-
-                  webView.load(navigationAction.request)
                   return nil
               }
           }
           SWIFT
 
-      - name: Create Xcode project
+      - name: Create Xcode project configuration
         shell: bash
         run: |
           cat > WebsiteApp/project.yml <<'YAML'
           name: WebsiteApp
+
           options:
             bundleIdPrefix: com.websiteipa
             deploymentTarget:
               iOS: "15.0"
+
           targets:
             WebsiteApp:
               type: application
               platform: iOS
+
               sources:
-                - path: Sources
-                - path: WebsiteConfig.plist
-                  buildPhase: resources
+                - Sources
+
+              resources:
+                - Resources/WebsiteConfig.plist
+
               info:
                 properties:
                   CFBundleDisplayName: "GTA 6"
                   UILaunchScreen: {}
+
               settings:
                 base:
                   PRODUCT_BUNDLE_IDENTIFIER: com.websiteipa.gta6
@@ -184,7 +189,7 @@ jobs:
           cd WebsiteApp
           xcodegen generate --spec project.yml
 
-      - name: Build iOS app
+      - name: Build iOS application
         run: |
           xcodebuild \
             -project WebsiteApp/WebsiteApp.xcodeproj \
@@ -201,17 +206,18 @@ jobs:
           APP_PATH="$GITHUB_WORKSPACE/build/Build/Products/Release-iphoneos/WebsiteApp.app"
 
           if [ ! -d "$APP_PATH" ]; then
-            echo "The iOS app build did not produce WebsiteApp.app."
+            echo "ERROR: Application build failed."
             exit 1
           fi
 
           mkdir -p Payload
-          cp -R "$APP_PATH" Payload/
+          cp -R "$APP_PATH" Payload/WebsiteApp.app
+
           ditto -c -k --sequesterRsrc --keepParent Payload GTA-6.ipa
 
           test -s GTA-6.ipa
 
-      - name: Upload IPA
+      - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
           name: GTA-6-IPA
